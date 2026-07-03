@@ -242,6 +242,9 @@ def check_datapool(filepath: str, mode: str) -> dict:
             return {"passed": False, "issues": [f"Invalid JSON: {e}"]}
     issues = []
     required_fields = {'question': str, 'src': list, 'facts': list}
+    # 兼容 extract_images 的对象包装 {sub_questions: [...], images: [...]}
+    if isinstance(data, dict) and 'sub_questions' in data:
+        data = data['sub_questions']
     records = data if isinstance(data, list) else [data]
     for i, rec in enumerate(records):
         for field, ftype in required_fields.items():
