@@ -166,6 +166,11 @@ def main():
                    help='Output file path. If omitted, auto-generates from title+date')
     p.add_argument('--lang', default='zh', help='Language code')
 
+    p = sub.add_parser('extract-images',
+                       help='Extract candidate images from scraped HTML into data-pool.json')
+    p.add_argument('--datapool', required=True, help='Path to data-pool.json')
+    p.add_argument('--scraped-dir', required=True, help='Dir of scraped .html files')
+
     args = parser.parse_args()
 
     # ── Dispatch: checks ──
@@ -364,6 +369,12 @@ def main():
             print(f"Report assembled: {result['output_path']} ({result['line_count']} lines, {result['chapter_count']} chapters, {result['word_count']} chars)")
         _exit(result)
 
+
+    elif args.command == 'extract-images':
+        from dr_gen import extract_images
+        result = extract_images(args.datapool, args.scraped_dir)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        sys.exit(0 if result['passed'] else 1)
 
 if __name__ == '__main__':
     try:

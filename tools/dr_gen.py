@@ -4,6 +4,10 @@ import locale
 import os
 import re
 import sys
+import hashlib
+import urllib.request
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlparse
 
 from dr_check import check_encoding, load_profile
 from lang_config import get_lang_config, CHINESE_NUMERALS, LANG_CONFIG
@@ -968,3 +972,113 @@ def escape_currency(report_path: str) -> dict:
     os.replace(tmp, report_path)
 
     return {'passed': len(issues) == 0, 'issues': issues, 'changes': changes}
+
+
+# ── Image extraction helpers ──
+
+_IMG_NOISE_DOMAINS = (
+    'gravatar.com', 'google-analytics.com', 'googletagmanager.com',
+    'doubleclick.net', 'connect.facebook.net', 'cnzz.com', 'umeng.com',
+    'hm.baidu.com', 'pixel', 'beacon', 'clarity.ms', 'hotjar.com',
+)
+_IMG_NOISE_KEYWORDS = (
+    'icon', 'logo', 'avatar', 'loading', 'placeholder', 'spinner',
+    'sprite', 'track', 'favicon', 'blank', 'spacer', '1x1', 'pixel',
+)
+
+
+def _is_noise_image(url: str, alt: str) -> bool:
+    if not url or url.startswith('data:'):
+        return True
+    low = url.lower()
+    if any(d in low for d in _IMG_NOISE_DOMAINS):
+        return True
+    blob = f'{url} {alt}'.lower()
+    if any(k in blob for k in _IMG_NOISE_KEYWORDS):
+        return True
+    return False
+
+
+class _ImgExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.images = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() != 'img':
+            return
+        src = ''
+        alt = ''
+        for k, v in attrs:
+            if k == 'src' and v:
+                src = v
+            elif k == 'alt' and v:
+                alt = v
+        if src and not _is_noise_image(src, alt):
+            self.images.append({'url': src, 'alt': alt})
+
+
+_URL_COMMENT_RE = re.compile(r'^<!--\s*url:\s*(\S+?)\s*-->')
+
+
+def extract_images(datapool_path: str, scraped_dir: str) -> dict:
+    """Scan scraped HTML files, extract candidate images, merge into data-pool.json.
+
+    Each .html file first line must be an HTML comment with the source URL.
+    Returns dict {passed, issues, images_added, images_total}.
+    Writes images[] into the top-level data-pool.json (object-wrapped).
+    """
+    import json as _json
+    issues = []
+    with open(datapool_path, 'r', encoding='utf-8-sig') as f:
+        data = _json.load(f)
+
+    if not os.path.isdir(scraped_dir):
+        return {'passed': False, 'issues': [f'scraped_dir not found: {scraped_dir}'],
+                'images_added': 0, 'images_total': 0}
+
+    seen_urls = set()
+    collected = []
+    for name in sorted(os.listdir(scraped_dir)):
+        if not name.endswith('.html'):
+            continue
+        path = os.path.join(scraped_dir, name)
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            text = f.read()
+        parent_url = ''
+        m = _URL_COMMENT_RE.match(text.lstrip())
+        if m:
+            parent_url = m.group(1)
+        else:
+            issues.append(f'{name}: missing url comment first line, skipped')
+            continue
+        parser = _ImgExtractor()
+        try:
+            parser.feed(text)
+        except Exception as e:
+            issues.append(f'{name}: HTML parse error {e}')
+            continue
+        for img in parser.images:
+            if img['url'] in seen_urls:
+                continue
+            seen_urls.add(img['url'])
+            domain = urlparse(img['url']).netloc
+            collected.append({
+                'url': img['url'],
+                'alt': img['alt'],
+                'parent_url': parent_url,
+                'src_domain': domain,
+                'origin': 'scraped',
+            })
+
+    # data-pool.json original structure is a list; wrap to object to carry images.
+    if isinstance(data, list):
+        out = {'sub_questions': data, 'images': collected}
+    else:
+        out = data
+        out['images'] = collected
+    with open(datapool_path, 'w', encoding='utf-8') as f:
+        _json.dump(out, f, ensure_ascii=False, indent=2)
+
+    return {'passed': True, 'issues': issues,
+            'images_added': len(collected), 'images_total': len(collected)}
