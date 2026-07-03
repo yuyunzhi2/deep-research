@@ -1082,3 +1082,154 @@ def extract_images(datapool_path: str, scraped_dir: str) -> dict:
 
     return {'passed': True, 'issues': issues,
             'images_added': len(collected), 'images_total': len(collected)}
+
+
+_IMG_PLACEHOLDER_RE = re.compile(
+    r'\[IMG:([^|\]]+)\|([^|\]]+)\|([^|\]]+)(?:\|([^|\]]+)\|([^|\]]+))?(?:\|([^|\]]+)\|([^|\]]+))?\]'
+)
+_SUBSECTION_RE = re.compile(r'^###\s+([\d.]+)\s+(.*)$', re.MULTILINE)
+
+
+def _ext_from_url(url: str, content_type: str = '') -> str:
+    ct_map = {'image/jpeg': '.jpg', 'image/png': '.png', 'image/gif': '.gif',
+              'image/webp': '.webp', 'image/svg+xml': '.svg'}
+    if content_type in ct_map:
+        return ct_map[content_type]
+    path = urlparse(url).path
+    for ext in ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg'):
+        if path.lower().endswith(ext):
+            return ext
+    return '.jpg'
+
+
+def _download_image(url: str, dest_dir: str, seq: str):
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = resp.read()
+            info = resp.info()
+            ct = info.get_content_type() if hasattr(info, 'get_content_type') else ''
+        ext = _ext_from_url(url, ct)
+        h = hashlib.md5(url.encode('utf-8')).hexdigest()[:8]
+        fname = f'img-{seq}-{h}{ext}'
+        path = os.path.join(dest_dir, fname)
+        with open(path, 'wb') as f:
+            f.write(data)
+        return path
+    except Exception:
+        return None
+
+
+def curate_images(chapters_dir: str, assets_dir: str, verify_path: str) -> dict:
+    """Scan chapter files for [IMG:...] placeholders, download candidates,
+    write images-to-verify.json for main agent multimodal review.
+
+    Returns {passed, issues, placeholders, downloaded}.
+    """
+    issues = []
+    os.makedirs(assets_dir, exist_ok=True)
+    downloaded_cache = {}
+    to_verify = []
+    placeholder_count = 0
+
+    files = sorted(f for f in os.listdir(chapters_dir)
+                   if f.startswith('chapter-') and f.endswith('.md'))
+    for fname in files:
+        chap_num = ''.join(c for c in fname if c.isdigit()) or '0'
+        path = os.path.join(chapters_dir, fname)
+        with open(path, 'r', encoding='utf-8') as f:
+            text = f.read()
+        snippets = {}
+        for m in _SUBSECTION_RE.finditer(text):
+            sid = m.group(1)
+            rest = text[m.end():]
+            snippets[sid] = rest[:300].strip()
+        for m in _IMG_PLACEHOLDER_RE.finditer(text):
+            placeholder_count += 1
+            sid = m.group(1).strip()
+            pairs = []
+            i = 2
+            while i + 1 <= len(m.groups()) and m.group(i) and m.group(i + 1):
+                pairs.append((m.group(i).strip(), m.group(i + 1).strip()))
+                i += 2
+            if not pairs:
+                continue
+            candidates = []
+            for url, alt in pairs:
+                if url.upper() == 'NONE':
+                    continue
+                if url in downloaded_cache:
+                    local = downloaded_cache[url]
+                else:
+                    local = _download_image(url, assets_dir, chap_num)
+                    downloaded_cache[url] = local
+                if local:
+                    candidates.append({'local_path': local, 'url': url, 'alt': alt})
+            if candidates:
+                to_verify.append({
+                    'chapter': chap_num,
+                    'subsection_id': sid,
+                    'candidates': candidates,
+                    'text_snippet': snippets.get(sid, ''),
+                })
+
+    with open(verify_path, 'w', encoding='utf-8') as f:
+        json.dump(to_verify, f, ensure_ascii=False, indent=2)
+
+    return {'passed': True, 'issues': issues,
+            'placeholders': placeholder_count, 'downloaded': len(downloaded_cache)}
+
+
+def _rel_path(abs_path: str, base: str) -> str:
+    try:
+        return 'assets/' + os.path.relpath(abs_path, base).replace('\\', '/')
+    except ValueError:
+        return os.path.basename(abs_path).replace('\\', '/')
+
+
+def apply_images(chapters_dir: str, verified_path: str, assets_base: str) -> dict:
+    """Replace [IMG:...] placeholders per verified choices, or remove them.
+
+    verified_path: JSON list of {chapter, subsection_id, chosen_local_path, alt}.
+    assets_base: absolute path to the reports/{LANG}/assets dir, for rel path calc.
+    Returns {passed, issues, replaced, removed}.
+    """
+    issues = []
+    with open(verified_path, 'r', encoding='utf-8-sig') as f:
+        verified = json.load(f)
+    chosen = {}
+    for v in verified:
+        key = (str(v.get('chapter', '')), str(v.get('subsection_id', '')))
+        chosen[key] = (v.get('chosen_local_path', ''), v.get('alt', ''))
+
+    replaced = 0
+    removed = 0
+    files = sorted(f for f in os.listdir(chapters_dir)
+                   if f.startswith('chapter-') and f.endswith('.md'))
+    for fname in files:
+        chap_num = ''.join(c for c in fname if c.isdigit()) or '0'
+        path = os.path.join(chapters_dir, fname)
+        with open(path, 'r', encoding='utf-8') as f:
+            text = f.read()
+
+        def _sub(m):
+            nonlocal replaced, removed
+            sid = m.group(1).strip()
+            key = (chap_num, sid)
+            local, alt = chosen.get(key, ('', ''))
+            if local:
+                rel = _rel_path(local, assets_base)
+                a = alt or (m.group(3).strip() if m.lastindex >= 3 else '')
+                replaced += 1
+                return f'![{a}]({rel})'
+            else:
+                removed += 1
+                return ''
+
+        new_text = _IMG_PLACEHOLDER_RE.sub(_sub, text)
+        new_text = re.sub(r'\n{3,}', '\n\n', new_text)
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(new_text)
+
+    return {'passed': True, 'issues': issues,
+            'replaced': replaced, 'removed': removed}

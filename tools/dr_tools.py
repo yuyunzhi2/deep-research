@@ -171,6 +171,18 @@ def main():
     p.add_argument('--datapool', required=True, help='Path to data-pool.json')
     p.add_argument('--scraped-dir', required=True, help='Dir of scraped .html files')
 
+    p = sub.add_parser('curate-images',
+                       help='Download placeholder candidate images and build verify list')
+    p.add_argument('--chapters-dir', required=True)
+    p.add_argument('--assets-dir', required=True, help='Output dir for downloaded images')
+    p.add_argument('--verify', required=True, help='Output path for images-to-verify.json')
+
+    p = sub.add_parser('apply-images',
+                       help='Replace [IMG:...] placeholders with verified images or remove')
+    p.add_argument('--chapters-dir', required=True)
+    p.add_argument('--verified', required=True, help='Path to images-verified.json')
+    p.add_argument('--assets-base', required=True, help='Absolute path to reports/{LANG}/assets')
+
     args = parser.parse_args()
 
     # ── Dispatch: checks ──
@@ -373,6 +385,17 @@ def main():
     elif args.command == 'extract-images':
         from dr_gen import extract_images
         result = extract_images(args.datapool, args.scraped_dir)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        sys.exit(0 if result['passed'] else 1)
+
+    elif args.command == 'curate-images':
+        from dr_gen import curate_images
+        result = curate_images(args.chapters_dir, args.assets_dir, args.verify)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        sys.exit(0 if result['passed'] else 1)
+    elif args.command == 'apply-images':
+        from dr_gen import apply_images
+        result = apply_images(args.chapters_dir, args.verified, args.assets_base)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         sys.exit(0 if result['passed'] else 1)
 
