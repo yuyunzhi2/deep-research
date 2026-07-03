@@ -183,6 +183,8 @@ Step 2 — 多源并行搜索（Layer 0-3 同时发出）
 
 **Layer 3 — sources.json 优质源搜索**：先并行 health check（`webfetch(url=health_url, timeout=5)` 检测所有 `lang` 匹配 `{LANG}` 的源，非 200/超时标记 dead 跳过）。对存活源用 `webfetch(url=url_template.replace("{query}", url编码的关键词))` 一次性并行发出全部搜索。
 
+**微信源特殊处理**：当源条目含 `fetch: stealthy`（如 `weixin_sogou`）时，搜索结果页用 `scrapling_bulk_stealthy_fetch`（而非默认 `get`）抓取。从返回内容中提取所有 `mp.weixin.qq.com/s/...` 链接，追加进 Step 4 抓取队列（公众号文章全文走正常 Step 4 Scrapling 抓取）。搜狗频控/验证码导致抓取失败 → 跳过该源，不影响其他源。
+
 所有层的搜索结果合并去重后进入抓取队列。
 
 ### Step 2a — 逐子问题搜索元数据记录（内部追踪，供 manifest 使用）
@@ -306,6 +308,14 @@ Step 3 — 免费数据源补强（Layer 4，与 Scrapling 抓取并行）
 
    终止后，已获得的 URL 直接进入 Step 4 抓取队列。未完成的子问题在数据池中标记 gap。
 
+**图片兜底（SearXNG 图搜）**：当某子问题在 data-pool 的 `images[]` 中候选图 < 2 张时，用 SearXNG 图片搜索补强：
+
+```
+webfetch(url="https://search.h33.top/search?q={URL编码的子问题关键词}&categories=images&format=json", timeout=10)
+```
+
+从返回 JSON 的 `results[].img_src` 取图 URL，连同 `results[].url`（source page）写入 `images[]`，标 `origin=searxng`。每子问题最多补 3 张。失败则跳过，不阻塞。
+
 Step 4 — Scrapling 批量抓取（与 Step 3 并行）
 
 ### Scrapling 批量抓取（与补强搜索并行）
@@ -334,6 +344,14 @@ Step 4 — Scrapling 批量抓取（与 Step 3 并行）
     │ 禁止从搜索引擎摘要片段直接提取数据。                  │
    │ 所有抓取工具全部失败则标记"来源稀缺"并跳过该子问题。    │
    └─────────────────────────────────────────────────────┘
+
+**图片候选采集（与抓取并行）**：每篇成功抓取的页面，将其原始 HTML 写入 `{TMPDIR}/scraped/<hash>.html`，文件首行必须是 `<!-- url: {原始URL} -->` 注释（供 `extract-images` 反查来源）。写完后调用：
+
+```
+python {TOOLSDIR}/dr_tools.py extract-images --datapool {TMPDIR}/data-pool.json --scraped-dir {TMPDIR}/scraped
+```
+
+该命令从 HTML 提取候选图（过滤图标/头像/追踪像素），写入 data-pool.json 的 `images[]` 字段。
 
 Step 5 — 直接提取数据池（不嵌套子 agent，I/O 并行）
 
@@ -429,6 +447,8 @@ manifest 中的 `fetch_method` 字段根据 Step 4 的实际抓取情况填写�
 5. 不在不同子问题间重复使用同一来源的同一数据
 6. 矛盾数据并排记录，不得合并
 7. **补强限时**：Step 3 从启动到终止总耗时默认 ≤ 30 秒。超时后已获得的 URL 继续进入 Step 4，未完成的子问题标记 gap。不得因为补强未完成阻塞 Step 4 抓取或数据池构建。
+8. **图片采集不阻塞**：`extract-images` 失败或 `images[]` 为空时，报告照常产出（Task3 写 `[IMG:NONE]`，Task3.5 跳过该子节配图）。
+9. **微信源仅 {LANG}=zh 启用**：`weixin_sogou` 的 `lang=["zh"]`，非中文主题自动跳过。
 
 ## 作业
 1. 完成 SearXNG（Layer 1-2） + Step 0 补充引擎（如有） + sources.json 优质源（Layer 3） + Scrapling/webfetch 数据收集 + 数据池提取
