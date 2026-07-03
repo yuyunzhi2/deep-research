@@ -43,6 +43,7 @@ repository: https://github.com/hoolulu/deep-research
 | 14 | **四段式结构** | 顺序固定为：报告标题 → 元数据块（含六字段 + 参考来源行） → `## 目录` → 正文各章 → 尾部（参考来源 + 免责声明） |
 | 15 | **编码洁净** | 所有中间文件（outline.json / data-pool.json / chapter-*.md）必须使用 **UTF-8 无 BOM** 编码写入，不得出现替换字符（\ufffd）或 GBK→UTF-8 Mojibake。子 agent 在写入前必须自行验证编码洁净，不得将编码问题遗留到主 agent |
 | 16 | **纯文本公式** | 报告中不得使用 LaTeX/math 公式语法（`$...$`、`$$...$$`、`\[...\]` 等）。公式必须用纯文本或 Unicode 符号表达，确保复制到任何编辑器都不产生渲染问题 |
+| 17 | **子节配图** | 每个子节（`### N.x`）配一张与正文契合的图，图片下载到 `reports/{LANG}/assets/`，引用相对路径。无合适图则该子节无图（不强制） |
 
 ### 时间锚定规则
 
@@ -183,6 +184,33 @@ repository: https://github.com/hoolulu/deep-research
          - 再次用 `read` 确认
        - todowrite 标记每章 completed
        - 向用户报告最终章节完成情况（使用 $LANG 语言）
+ 7.5 ══ Task 3.5 — Image Curation（主 agent 执行） ══
+
+    前置：Task3 已写出各 chapter-N.md，含 `[IMG:...]` 占位标记。
+
+    → Step 1 — 下载候选图并生成校验清单
+      python {TOOLSDIR}/dr_tools.py curate-images \
+        --chapters-dir {TMPDIR}/chapters/ \
+        --assets-dir {SKILLDIR}/reports/{LANG}/assets/ \
+        --verify {TMPDIR}/images-to-verify.json
+
+    → Step 2 — 主 agent 多模态识图校验
+      逐条读取 {TMPDIR}/images-to-verify.json 中的项：
+      - 用 view_image 读取每个 candidate 的 local_path
+      - 比对该子节 text_snippet，判断图片是否与正文内容契合
+      - 契合 → 记录 chosen_local_path；不契合 → 试下一个候选
+      - 全部候选都不契合 → chosen_local_path 留空（该子节无图）
+      - 无多模态能力 → 直接采用首选候选（降级，在 manifest 标注 degraded）
+      输出 {TMPDIR}/images-verified.json（结构同 to-verify，每项加 chosen_local_path 字段）
+
+    → Step 3 — 注入图片或删除占位
+      python {TOOLSDIR}/dr_tools.py apply-images \
+        --chapters-dir {TMPDIR}/chapters/ \
+        --verified {TMPDIR}/images-verified.json \
+        --assets-base {SKILLDIR}/reports/{LANG}/assets/
+
+    → 容错：任一步失败 → 跳过配图，报告照常进入 Task4
+
      8. ══ Task 4 — 验证 + 装配 + QA（**主 agent 直接执行**） ══
      → **Step 0 — 清理残留**：删除 {SKILLDIR}/reports/ 目录下所有 0 字节文件（前次装配失败的空壳）；创建 {SKILLDIR}/reports/$LANG/ 子目录（如果不存在）
      → **Step 1 — 批量验证**：`python {TOOLSDIR}/dr_tools.py validate-all-chapters --chapters-dir {TMPDIR}/chapters/ --chapters {chapter_count}`，内部 ThreadPoolExecutor 并行验证所有章节。从输出 JSON 的 `failed_chapters` 中找到失败章节，逐个重新生成（重新派发章节 agent → 重新验证该章）。
