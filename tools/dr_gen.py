@@ -1059,12 +1059,13 @@ def extract_images(datapool_path: str, scraped_dir: str) -> dict:
             issues.append(f'{name}: HTML parse error {e}')
             continue
         for img in parser.images:
-            if img['url'] in seen_urls:
+            resolved = _resolve_url(img['url'], parent_url)
+            if not resolved or resolved in seen_urls:
                 continue
-            seen_urls.add(img['url'])
-            domain = urlparse(img['url']).netloc
+            seen_urls.add(resolved)
+            domain = urlparse(resolved).netloc
             collected.append({
-                'url': img['url'],
+                'url': resolved,
                 'alt': img['alt'],
                 'parent_url': parent_url,
                 'src_domain': domain,
@@ -1102,22 +1103,76 @@ def _ext_from_url(url: str, content_type: str = '') -> str:
     return '.jpg'
 
 
-def _download_image(url: str, dest_dir: str, seq: str):
-    try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = resp.read()
-            info = resp.info()
-            ct = info.get_content_type() if hasattr(info, 'get_content_type') else ''
-        ext = _ext_from_url(url, ct)
-        h = hashlib.md5(url.encode('utf-8')).hexdigest()[:8]
-        fname = f'img-{seq}-{h}{ext}'
-        path = os.path.join(dest_dir, fname)
-        with open(path, 'wb') as f:
-            f.write(data)
-        return path
-    except Exception:
-        return None
+def _resolve_url(url: str, parent_url: str) -> str:
+    """Resolve relative/protocol-relative URLs against the parent page URL."""
+    if not url:
+        return ''
+    url = url.strip()
+    if url.startswith('//'):
+        scheme = urlparse(parent_url).scheme or 'https'
+        return f'{scheme}:{url}'
+    if url.startswith('/'):
+        base = urlparse(parent_url)
+        return f'{base.scheme}://{base.netloc}{url}'
+    if not url.startswith('http://') and not url.startswith('https://') and not url.startswith('data:'):
+        return urljoin(parent_url, url)
+    return url
+
+
+def _download_image(url: str, dest_dir: str, seq: str, parent_url: str = ''):
+    """Download an image with Referer header and Scrapling fallback for hotlink protection."""
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7',
+    }
+    if parent_url:
+        parent_domain = urlparse(parent_url).netloc
+        img_domain = urlparse(url).netloc
+        if parent_domain == img_domain:
+            headers['Referer'] = parent_url
+        else:
+            headers['Referer'] = f'{urlparse(url).scheme}://{img_domain}/'
+
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = resp.read()
+                if len(data) < 500:
+                    continue
+                info = resp.info()
+                ct = info.get_content_type() if hasattr(info, 'get_content_type') else ''
+            ext = _ext_from_url(url, ct)
+            h = hashlib.md5(url.encode('utf-8')).hexdigest()[:8]
+            fname = f'img-{seq}-{h}{ext}'
+            path = os.path.join(dest_dir, fname)
+            with open(path, 'wb') as f:
+                f.write(data)
+            return path
+        except Exception:
+            if attempt == 0:
+                try:
+                    import scrapling
+                    resp_s = scrapling.StealthyFetcher.fetch(url, headless=True, timeout=15000)
+                    content = resp_s.html_content
+                    if content and len(content) > 500:
+                        b64_match = re.search(r'data:image/([^;]+);base64,(.*?)["\']', content)
+                        if b64_match:
+                            import base64
+                            img_data = base64.b64decode(b64_match.group(2))
+                            if len(img_data) > 500:
+                                ext = '.' + b64_match.group(1).split('+')[0]
+                                h = hashlib.md5(url.encode('utf-8')).hexdigest()[:8]
+                                fname = f'img-{seq}-{h}{ext}'
+                                path = os.path.join(dest_dir, fname)
+                                with open(path, 'wb') as f:
+                                    f.write(img_data)
+                                return path
+                except Exception:
+                    pass
+            continue
+    return None
 
 
 def curate_images(chapters_dir: str, assets_dir: str, verify_path: str) -> dict:
@@ -1161,7 +1216,7 @@ def curate_images(chapters_dir: str, assets_dir: str, verify_path: str) -> dict:
                 if url in downloaded_cache:
                     local = downloaded_cache[url]
                 else:
-                    local = _download_image(url, assets_dir, chap_num)
+                    local = _download_image(url, assets_dir, chap_num, parent_url='')
                     downloaded_cache[url] = local
                 if local:
                     candidates.append({'local_path': local, 'url': url, 'alt': alt})
@@ -1233,3 +1288,206 @@ def apply_images(chapters_dir: str, verified_path: str, assets_base: str) -> dic
 
     return {'passed': True, 'issues': issues,
             'replaced': replaced, 'removed': removed}
+
+# ── Sogou Weixin Search ──────────────────────────────────────────────────
+
+import html as _html_mod
+import time as _time
+
+
+def sogou_weixin_search(query: str, output_path: str, max_results: int = 10) -> dict:
+    """Search WeChat public account articles via Sogou.
+
+    Fetches the search results page using StealthyFetcher, extracts article
+    metadata (title, summary, account, date, redirect href), and optionally
+    tries to follow redirects to get full article content.
+
+    Returns {passed, issues, query, articles_found, articles_file}.
+    """
+    issues = []
+    import urllib.parse as _up
+    encoded = _up.quote(query)
+    search_url = f'https://weixin.sogou.com/weixin?type=2&query={encoded}'
+
+    try:
+        import scrapling
+        resp = scrapling.StealthyFetcher.fetch(search_url, headless=True, timeout=20000)
+        page_html = resp.html_content
+    except Exception as e:
+        return {'passed': False, 'issues': [f'StealthyFetcher failed: {e}'],
+                'query': query, 'articles_found': 0, 'articles_file': ''}
+
+    if not page_html or len(page_html) < 500:
+        return {'passed': False, 'issues': ['Empty or too-short response'],
+                'query': query, 'articles_found': 0, 'articles_file': ''}
+
+    # Check for anti-spider redirect
+    if 'antispider' in page_html.lower():
+        issues.append('Anti-spider page detected on search; trying DynamicFetcher')
+        try:
+            resp = scrapling.DynamicFetcher.fetch(search_url, headless=True, timeout=20000)
+            page_html = resp.html_content
+            if 'antispider' in page_html.lower():
+                return {'passed': False, 'issues': ['Anti-spider captcha on both fetchers'],
+                        'query': query, 'articles_found': 0, 'articles_file': ''}
+        except Exception as e:
+            return {'passed': False, 'issues': [f'DynamicFetcher also failed: {e}'],
+                    'query': query, 'articles_found': 0, 'articles_file': ''}
+
+    # Parse article metadata from the search results page
+    articles = _parse_sogou_results(page_html)
+
+    # Try to follow redirect links for full article content (best-effort, non-blocking)
+    # Only attempt first 2 redirects (sogou rate-limits aggressively after that)
+    redirect_limit = min(2, len(articles))
+    for idx, art in enumerate(articles[:redirect_limit]):
+        if not art.get('redirect_href'):
+            continue
+        full_url = art['redirect_href']
+        if full_url.startswith('/'):
+            full_url = 'https://weixin.sogou.com' + _html_mod.unescape(full_url)
+        content_text = _fetch_weixin_article(full_url)
+        if content_text:
+            art['full_content'] = content_text
+            art['content_source'] = 'redirect'
+        else:
+            art['full_content'] = art.get('summary', '')
+            art['content_source'] = 'summary_fallback'
+        _time.sleep(1.0)  # rate limit between redirect fetches
+
+    # Remaining articles: use summary as content
+    for art in articles[redirect_limit:]:
+        art['full_content'] = art.get('summary', '')
+        art['content_source'] = 'summary_fallback'
+
+    articles = articles[:max_results]
+    with open(output_path, 'w', encoding='utf-8') as f:
+        json.dump({
+            'query': query,
+            'search_url': search_url,
+            'article_count': len(articles),
+            'articles': articles,
+        }, f, ensure_ascii=False, indent=2)
+
+    return {'passed': True, 'issues': issues,
+            'query': query, 'articles_found': len(articles),
+            'articles_file': output_path}
+
+
+def _parse_sogou_results(page_html: str) -> list:
+    """Extract article metadata from Sogou WeChat search results HTML."""
+    articles = []
+    seen_hrefs = set()
+
+    # Find all h3 > a tags (article titles with links)
+    h3_pattern = re.compile(
+        r'<h3>\s*<a[^>]*href="([^"]*)"[^>]*>(.*?)</a>\s*</h3>'
+        r'(.*?)'
+        r'(?=<h3>|</div>\s*<div|</div>\s*</div>|$)',
+        re.DOTALL
+    )
+
+    for m in h3_pattern.finditer(page_html):
+        href = _html_mod.unescape(m.group(1))
+        title_html = m.group(2)
+        rest_html = m.group(3)
+
+        title = re.sub(r'<[^>]+>', '', title_html).strip()
+        if not title or href in seen_hrefs:
+            continue
+        seen_hrefs.add(href)
+
+        # Extract summary from txt-info paragraph
+        summary = ''
+        sum_m = re.search(r'<p class="txt-info"[^>]*>(.*?)</p>', rest_html, re.DOTALL)
+        if sum_m:
+            summary = re.sub(r'<[^>]+>', '', sum_m.group(1)).strip()
+
+        # Extract account name (stored in all-time-y2 span in sogou weixin)
+        account = ''
+        acc_m = re.search(r'class="all-time-y2"[^>]*>(.*?)</span>', rest_html, re.DOTALL)
+        if acc_m:
+            account = re.sub(r'<[^>]+>', '', acc_m.group(1)).strip()
+        if not account:
+            acc_m = re.search(r'class="account"[^>]*>(.*?)</a>', rest_html, re.DOTALL)
+            if acc_m:
+                account = re.sub(r'<[^>]+>', '', acc_m.group(1)).strip()
+
+        # Extract date from timeConvert timestamp
+        date = ''
+        date_m = re.search(r"timeConvert\('(\d+)'\)(.*?)<", rest_html, re.DOTALL)
+        if date_m:
+            ts = int(date_m.group(1))
+            try:
+                from datetime import datetime
+                date = datetime.fromtimestamp(ts).strftime('%Y-%m-%d')
+            except Exception:
+                date = date_m.group(2).strip()
+                date = re.sub(r'<[^>]+>', '', date).strip()
+
+        articles.append({
+            'title': title,
+            'summary': summary,
+            'account': account,
+            'date': date,
+            'redirect_href': href,
+            'full_url': ('https://weixin.sogou.com' + _html_mod.unescape(href))
+                        if href.startswith('/') else href,
+        })
+
+    return articles
+
+
+def _fetch_weixin_article(redirect_url: str) -> str:
+    """Follow a Sogou redirect URL to get the actual WeChat article content.
+
+    Tries DynamicFetcher first (handles JS redirects), then StealthyFetcher.
+    Returns article text content, or empty string on failure.
+    """
+    try:
+        import scrapling
+        # Try DynamicFetcher first - it can handle JS-based redirects
+        try:
+            resp = scrapling.DynamicFetcher.fetch(redirect_url, headless=True, timeout=15000)
+            html = resp.html_content
+            if html and 'antispider' not in html.lower() and 'mp.weixin.qq.com' in html:
+                return _extract_weixin_text(html)
+            if html and 'antispider' not in html.lower() and len(html) > 2000:
+                return _extract_weixin_text(html)
+        except Exception:
+            pass
+
+        # Fallback: StealthyFetcher
+        try:
+            resp = scrapling.StealthyFetcher.fetch(redirect_url, headless=True, timeout=15000)
+            html = resp.html_content
+            if html and 'antispider' not in html.lower() and len(html) > 2000:
+                return _extract_weixin_text(html)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return ''
+
+
+def _extract_weixin_text(html: str) -> str:
+    """Extract readable text from a WeChat article HTML page."""
+    # Remove scripts and styles
+    text = re.sub(r'<script[^>]*>.*?</script>', '', html, flags=re.DOTALL)
+    text = re.sub(r'<style[^>]*>.*?</style>', '', text, flags=re.DOTALL)
+    # Try to find the article content div
+    content_m = re.search(r'<div class="rich_media_content[^"]*"[^>]*>(.*?)</div>\s*(?:<div|</div>\s*$)',
+                          text, re.DOTALL)
+    if content_m:
+        text = content_m.group(1)
+    # Convert to plain text
+    text = re.sub(r'<br\s*/?>', '\n', text)
+    text = re.sub(r'<p[^>]*>', '\n', text)
+    text = re.sub(r'</p>', '', text)
+    text = re.sub(r'<[^>]+>', '', text)
+    text = re.sub(r'&nbsp;', ' ', text)
+    text = re.sub(r'&amp;', '&', text)
+    text = re.sub(r'&lt;', '<', text)
+    text = re.sub(r'&gt;', '>', text)
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    return text.strip()

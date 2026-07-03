@@ -55,7 +55,7 @@ class TestCurateImages(unittest.TestCase):
         import dr_gen
         def fake(req, *a, **k):
             class R:
-                def __init__(self): self._buf = b'fakeimg'
+                def __init__(self): self._buf = b'fakeimg' * 100  # >500 bytes to pass size check
                 def read(self): return self._buf
                 def __enter__(self): return self
                 def __exit__(self, *a): pass

@@ -183,7 +183,11 @@ Step 2 — 多源并行搜索（Layer 0-3 同时发出）
 
 **Layer 3 — sources.json 优质源搜索**：先并行 health check（`webfetch(url=health_url, timeout=5)` 检测所有 `lang` 匹配 `{LANG}` 的源，非 200/超时标记 dead 跳过）。对存活源用 `webfetch(url=url_template.replace("{query}", url编码的关键词))` 一次性并行发出全部搜索。
 
-**微信源特殊处理**：当源条目含 `fetch: stealthy`（如 `weixin_sogou`）时，搜索结果页用 `scrapling_bulk_stealthy_fetch`（而非默认 `get`）抓取。从返回内容中提取所有 `mp.weixin.qq.com/s/...` 链接，追加进 Step 4 抓取队列（公众号文章全文走正常 Step 4 Scrapling 抓取）。搜狗频控/验证码导致抓取失败 → 跳过该源，不影响其他源。
+**微信源特殊处理**：当源条目含 `fetch: stealthy`（如 `weixin_sogou`）时，**使用专用命令**而非默认抓取：
+```
+python {TOOLSDIR}/dr_tools.py sogou-weixin-search --query "{子问题关键词} {target_year}" --output {TMPDIR}/weixin-search-{index}.json --max-results 5
+```
+该命令内部用 StealthyFetcher 抓取搜狗微信搜索结果页，解析文章元数据（标题、摘要、公众号、日期），并尝试跟随重定向获取全文。从输出 JSON 的 `articles[].full_content` 中提取数据，直接写入 data-pool（无需再进 Step 4 抓取队列）。搜狗频控/验证码导致抓取失败 → 跳过该源，不影响其他源。
 
 所有层的搜索结果合并去重后进入抓取队列。
 
@@ -315,6 +319,11 @@ webfetch(url="https://search.h33.top/search?q={URL编码的子问题关键词}&c
 ```
 
 从返回 JSON 的 `results[].img_src` 取图 URL，连同 `results[].url`（source page）写入 `images[]`，标 `origin=searxng`。每子问题最多补 3 张。失败则跳过，不阻塞。
+⚠️ **重要**：SearXNG 图搜返回的 `img_src` 可能是缩略图 URL，需过滤：
+- 跳过 URL 含 `thumbnail`、`thumb`、`64px`、`&w=64`、`&s=` 的结果
+- 跳过 `.svg` 格式（非照片类）
+- 优先选择 URL 中含 `original`、`full`、`large`、`big` 的结果
+- `img_src` 以 `//` 开头时补全 `https:` 前缀
 
 Step 4 — Scrapling 批量抓取（与 Step 3 并行）
 

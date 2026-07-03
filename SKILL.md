@@ -194,6 +194,9 @@ repository: https://github.com/hoolulu/deep-research
         --assets-dir {SKILLDIR}/reports/{LANG}/assets/ \
         --verify {TMPDIR}/images-to-verify.json
 
+      下载引擎已优化：自动添加 Referer 头绕过防盗链，处理协议相对 URL（`//cdn...`），
+      首次失败后用 Scrapling StealthyFetcher 重试。过小图片（<500B）自动跳过。
+
     → Step 2 — 主 agent 多模态识图校验
       逐条读取 {TMPDIR}/images-to-verify.json 中的项：
       - 用 view_image 读取每个 candidate 的 local_path
@@ -373,7 +376,11 @@ repository: https://github.com/hoolulu/deep-research
 3. `generate-confidence-section` → 可信评估（从 data-pool + manifest 聚合生成）
 4. `convert-citations` → 引用转换
 5. `escape-currency` → 货币符号转义
-4. `qa-report` → 质量检查
+6. `qa-report` → 质量检查
+7. `extract-images` → 从抓取的 HTML 提取候选图片到 data-pool.json
+8. `curate-images` → 下载候选图并生成多模态校验清单
+9. `apply-images` → 注入图片或删除占位
+10. `sogou-weixin-search` → 搜狗微信公众号文章搜索（StealthyFetcher + DynamicFetcher 双擎）
 
 **清理**：装配完成后主 agent 执行 `Remove-Item -Recurse -Force "{TMPDIR}"` 清理临时文件。
 

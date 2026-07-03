@@ -183,6 +183,12 @@ def main():
     p.add_argument('--verified', required=True, help='Path to images-verified.json')
     p.add_argument('--assets-base', required=True, help='Absolute path to reports/{LANG}/assets')
 
+    p = sub.add_parser('sogou-weixin-search',
+                       help='Search WeChat articles via Sogou, extract metadata + full content')
+    p.add_argument('--query', required=True, help='Search query')
+    p.add_argument('--output', required=True, help='Output JSON file path')
+    p.add_argument('--max-results', type=int, default=10, help='Max articles to fetch (default 10)')
+
     args = parser.parse_args()
 
     # ── Dispatch: checks ──
@@ -396,6 +402,12 @@ def main():
     elif args.command == 'apply-images':
         from dr_gen import apply_images
         result = apply_images(args.chapters_dir, args.verified, args.assets_base)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        sys.exit(0 if result['passed'] else 1)
+
+    elif args.command == 'sogou-weixin-search':
+        from dr_gen import sogou_weixin_search
+        result = sogou_weixin_search(args.query, args.output, args.max_results)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         sys.exit(0 if result['passed'] else 1)
 
