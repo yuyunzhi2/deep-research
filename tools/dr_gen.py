@@ -1375,93 +1375,188 @@ def tavily_image_search(query: str, output_path: str, max_results: int = 8) -> d
 
 import html as _html_mod
 import time as _time
+import os as _os_ws
 
 
-def sogou_weixin_search(query: str, output_path: str, max_results: int = 10) -> dict:
+def _get_wechatsogou_api():
+    """Import and instantiate WechatSogouAPI, returning None if unavailable."""
+    import sys
+    ws_path = _os_ws.environ.get('WECHATSOGOU_PATH',
+                                 r'D:\git\codexworkspace\WechatSogou')
+    if ws_path and ws_path not in sys.path:
+        sys.path.insert(0, ws_path)
+    try:
+        from wechatsogou import WechatSogouAPI, WechatSogouConst
+        return WechatSogouAPI, WechatSogouConst
+    except Exception:
+        return None
+
+
+def sogou_weixin_search(query, output_path, max_results=10):
     """Search WeChat public account articles via Sogou.
 
-    Fetches the search results page using StealthyFetcher, extracts article
-    metadata (title, summary, account, date, redirect href), and optionally
-    tries to follow redirects to get full article content.
-
-    Returns {passed, issues, query, articles_found, articles_file}.
+    Strategy:
+      1. WechatSogou.search_article(decode_url=False) for metadata.
+      2. Follow /link?url= with Scrapling DynamicFetcher for full text;
+         if antispider blocks it, fall back to Tavily title crosspost.
+      3. If WechatSogou import fails, fall back to Scrapling + manual parse.
     """
     issues = []
-    import urllib.parse as _up
-    encoded = _up.quote(query)
-    search_url = f'https://weixin.sogou.com/weixin?type=2&query={encoded}'
-
-    try:
-        import scrapling
-        resp = scrapling.StealthyFetcher.fetch(search_url, headless=True, timeout=20000)
-        page_html = resp.html_content
-    except Exception as e:
-        return {'passed': False, 'issues': [f'StealthyFetcher failed: {e}'],
-                'query': query, 'articles_found': 0, 'articles_file': ''}
-
-    if not page_html or len(page_html) < 500:
-        return {'passed': False, 'issues': ['Empty or too-short response'],
-                'query': query, 'articles_found': 0, 'articles_file': ''}
-
-    # Check for anti-spider redirect
-    if 'antispider' in page_html.lower():
-        issues.append('Anti-spider page detected on search; trying DynamicFetcher')
+    ws = _get_wechatsogou_api()
+    articles = []
+    if ws is not None:
+        WechatSogouAPI, WechatSogouConst = ws
         try:
-            resp = scrapling.DynamicFetcher.fetch(search_url, headless=True, timeout=20000)
-            page_html = resp.html_content
-            if 'antispider' in page_html.lower():
-                return {'passed': False, 'issues': ['Anti-spider captcha on both fetchers'],
-                        'query': query, 'articles_found': 0, 'articles_file': ''}
+            api = WechatSogouAPI(captcha_break_time=1)
+            raw_results = list(api.search_article(
+                query, page=1,
+                timesn=WechatSogouConst.search_article_time.anytime,
+                decode_url=False))
         except Exception as e:
-            return {'passed': False, 'issues': [f'DynamicFetcher also failed: {e}'],
-                    'query': query, 'articles_found': 0, 'articles_file': ''}
+            issues.append('WechatSogou search_article failed: ' + str(e) + '; falling back to Scrapling')
+            raw_results = []
+        articles = _normalize_wechatsogou_results(raw_results, query)
+    else:
+        issues.append('WechatSogou library not available; using Scrapling fallback')
+        articles = _scrapling_weixin_search(query)
 
-    # Parse article metadata from the search results page
-    articles = _parse_sogou_results(page_html)
+    tavily_key = _os_ws.environ.get('TAVILY_API_KEY', '')
+    for art in articles:
+        title = art.get('title', '')
+        redirect_href = art.get('redirect_href', '')
+        content_text = ''
+        source_url = ''
+        content_source = 'none'
 
-    # Try to follow redirect links for full article content (best-effort, non-blocking)
-    # Only attempt first 2 redirects (sogou rate-limits aggressively after that)
-    redirect_limit = min(2, len(articles))
-    for idx, art in enumerate(articles[:redirect_limit]):
-        if not art.get('redirect_href'):
-            continue
-        full_url = art['redirect_href']
-        if full_url.startswith('/'):
-            full_url = 'https://weixin.sogou.com' + _html_mod.unescape(full_url)
-        content_text = _fetch_weixin_article(full_url)
-        if content_text:
-            art['full_content'] = content_text
-            art['content_source'] = 'redirect'
-        else:
-            art['full_content'] = art.get('summary', '')
-            art['content_source'] = 'summary_fallback'
-        _time.sleep(1.0)  # rate limit between redirect fetches
+        if redirect_href:
+            full_url = redirect_href
+            if full_url.startswith('/'):
+                full_url = 'https://weixin.sogou.com' + _html_mod.unescape(full_url)
+            content_text = _fetch_weixin_article(full_url)
+            if content_text:
+                content_source = 'redirect'
 
-    # Remaining articles: use summary as content
-    for art in articles[redirect_limit:]:
-        art['full_content'] = art.get('summary', '')
-        art['content_source'] = 'summary_fallback'
+        if not content_text and tavily_key and title:
+            content_text, source_url = _tavily_find_fulltext(title, tavily_key)
+            if content_text:
+                content_source = 'tavily_crosspost'
+
+        if not content_text:
+            content_text = art.get('summary', '')
+            content_source = 'summary_fallback'
+
+        art['full_content'] = content_text
+        art['content_source'] = content_source
+        if source_url:
+            art['crosspost_url'] = source_url
+        _time.sleep(0.5)
 
     articles = articles[:max_results]
     with open(output_path, 'w', encoding='utf-8') as f:
         json.dump({
             'query': query,
-            'search_url': search_url,
+            'search_url': 'https://weixin.sogou.com/weixin?type=2&query=' + query,
             'article_count': len(articles),
             'articles': articles,
         }, f, ensure_ascii=False, indent=2)
 
-    return {'passed': True, 'issues': issues,
+    passed = len(articles) > 0
+    return {'passed': passed, 'issues': issues,
             'query': query, 'articles_found': len(articles),
             'articles_file': output_path}
 
 
-def _parse_sogou_results(page_html: str) -> list:
+def _normalize_wechatsogou_results(raw_results, query):
+    """Normalize WechatSogou search_article output into our article dict."""
+    articles = []
+    seen_urls = set()
+    for item in raw_results:
+        art = item.get('article', {}) if isinstance(item, dict) else {}
+        gzh = item.get('gzh', {}) if isinstance(item, dict) else {}
+        url = art.get('url', '') or ''
+        title = (art.get('title') or '').strip()
+        if not title:
+            continue
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
+        ts = art.get('time')
+        date = ''
+        if ts:
+            try:
+                from datetime import datetime
+                date = datetime.fromtimestamp(int(ts)).strftime('%Y-%m-%d')
+            except Exception:
+                date = str(ts)
+        articles.append({
+            'title': title,
+            'summary': (art.get('abstract') or '').strip(),
+            'account': (gzh.get('wechat_name') or '').strip(),
+            'date': date,
+            'redirect_href': url,
+            'full_url': url if url.startswith('http') else
+                        ('https://weixin.sogou.com' + url if url.startswith('/') else url),
+            'imgs': art.get('imgs') or [],
+        })
+    return articles
+
+
+def _scrapling_weixin_search(query):
+    """Fallback: search WeChat articles via Scrapling + manual HTML parse."""
+    import urllib.parse as _up
+    encoded = _up.quote(query)
+    search_url = 'https://weixin.sogou.com/weixin?type=2&query=' + encoded
+    try:
+        import scrapling
+        resp = scrapling.StealthyFetcher.fetch(search_url, headless=True, timeout=20000)
+        page_html = resp.html_content
+    except Exception:
+        try:
+            resp = scrapling.DynamicFetcher.fetch(search_url, headless=True, timeout=20000)
+            page_html = resp.html_content
+        except Exception:
+            return []
+    if not page_html or 'antispider' in page_html.lower():
+        return []
+    return _parse_sogou_results(page_html)
+
+
+def _tavily_find_fulltext(title, api_key):
+    """Use Tavily to find a cross-posted full-text version of a WeChat article.
+
+    Returns (content_text, source_url) or ('', '') on failure.
+    """
+    import urllib.request as _ur
+    payload = json.dumps({
+        'api_key': api_key,
+        'query': title,
+        'search_depth': 'basic',
+        'max_results': 3,
+    }).encode('utf-8')
+    req = _ur.Request('https://api.tavily.com/search', data=payload,
+                       headers={'Content-Type': 'application/json'})
+    try:
+        with _ur.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+    except Exception:
+        return '', ''
+    results = data.get('results', [])
+    if not results:
+        return '', ''
+    # Pick the first result with enough content (not just the top-scored one)
+    for best in results:
+        source_url = best.get('url', '')
+        content = best.get('content', '')
+        if content and len(content) > 100:
+            return content[:5000], source_url
+    return '', ''
+
+
+def _parse_sogou_results(page_html):
     """Extract article metadata from Sogou WeChat search results HTML."""
     articles = []
     seen_hrefs = set()
 
-    # Find all h3 > a tags (article titles with links)
     h3_pattern = re.compile(
         r'<h3>\s*<a[^>]*href="([^"]*)"[^>]*>(.*?)</a>\s*</h3>'
         r'(.*?)'
@@ -1475,37 +1570,31 @@ def _parse_sogou_results(page_html: str) -> list:
         rest_html = m.group(3)
 
         title = re.sub(r'<[^>]+>', '', title_html).strip()
+        title = title.replace('red_beg', '').replace('red_end', '').strip()
         if not title or href in seen_hrefs:
             continue
         seen_hrefs.add(href)
 
-        # Extract summary from txt-info paragraph
         summary = ''
         sum_m = re.search(r'<p class="txt-info"[^>]*>(.*?)</p>', rest_html, re.DOTALL)
         if sum_m:
             summary = re.sub(r'<[^>]+>', '', sum_m.group(1)).strip()
+            summary = summary.replace('red_beg', '').replace('red_end', '').strip()
 
-        # Extract account name (stored in all-time-y2 span in sogou weixin)
         account = ''
         acc_m = re.search(r'class="all-time-y2"[^>]*>(.*?)</span>', rest_html, re.DOTALL)
         if acc_m:
             account = re.sub(r'<[^>]+>', '', acc_m.group(1)).strip()
-        if not account:
-            acc_m = re.search(r'class="account"[^>]*>(.*?)</a>', rest_html, re.DOTALL)
-            if acc_m:
-                account = re.sub(r'<[^>]+>', '', acc_m.group(1)).strip()
 
-        # Extract date from timeConvert timestamp
         date = ''
-        date_m = re.search(r"timeConvert\('(\d+)'\)(.*?)<", rest_html, re.DOTALL)
+        date_m = re.search(r"timeConvert\('(\d+)'\)", rest_html)
         if date_m:
             ts = int(date_m.group(1))
             try:
                 from datetime import datetime
                 date = datetime.fromtimestamp(ts).strftime('%Y-%m-%d')
             except Exception:
-                date = date_m.group(2).strip()
-                date = re.sub(r'<[^>]+>', '', date).strip()
+                pass
 
         articles.append({
             'title': title,
@@ -1515,20 +1604,16 @@ def _parse_sogou_results(page_html: str) -> list:
             'redirect_href': href,
             'full_url': ('https://weixin.sogou.com' + _html_mod.unescape(href))
                         if href.startswith('/') else href,
+            'imgs': [],
         })
 
     return articles
 
 
-def _fetch_weixin_article(redirect_url: str) -> str:
-    """Follow a Sogou redirect URL to get the actual WeChat article content.
-
-    Tries DynamicFetcher first (handles JS redirects), then StealthyFetcher.
-    Returns article text content, or empty string on failure.
-    """
+def _fetch_weixin_article(redirect_url):
+    """Follow a Sogou redirect URL to get the actual WeChat article content."""
     try:
         import scrapling
-        # Try DynamicFetcher first - it can handle JS-based redirects
         try:
             resp = scrapling.DynamicFetcher.fetch(redirect_url, headless=True, timeout=15000)
             html = resp.html_content
@@ -1538,8 +1623,6 @@ def _fetch_weixin_article(redirect_url: str) -> str:
                 return _extract_weixin_text(html)
         except Exception:
             pass
-
-        # Fallback: StealthyFetcher
         try:
             resp = scrapling.StealthyFetcher.fetch(redirect_url, headless=True, timeout=15000)
             html = resp.html_content
@@ -1552,17 +1635,14 @@ def _fetch_weixin_article(redirect_url: str) -> str:
     return ''
 
 
-def _extract_weixin_text(html: str) -> str:
+def _extract_weixin_text(html_str):
     """Extract readable text from a WeChat article HTML page."""
-    # Remove scripts and styles
-    text = re.sub(r'<script[^>]*>.*?</script>', '', html, flags=re.DOTALL)
+    text = re.sub(r'<script[^>]*>.*?</script>', '', html_str, flags=re.DOTALL)
     text = re.sub(r'<style[^>]*>.*?</style>', '', text, flags=re.DOTALL)
-    # Try to find the article content div
     content_m = re.search(r'<div class="rich_media_content[^"]*"[^>]*>(.*?)</div>\s*(?:<div|</div>\s*$)',
                           text, re.DOTALL)
     if content_m:
         text = content_m.group(1)
-    # Convert to plain text
     text = re.sub(r'<br\s*/?>', '\n', text)
     text = re.sub(r'<p[^>]*>', '\n', text)
     text = re.sub(r'</p>', '', text)

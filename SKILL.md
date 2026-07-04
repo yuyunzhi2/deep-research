@@ -388,7 +388,7 @@ repository: https://github.com/hoolulu/deep-research
 7. `extract-images` → 从抓取的 HTML 提取候选图片到 data-pool.json
 8. `curate-images` → 下载候选图并生成多模态校验清单
 9. `apply-images` → 注入图片或删除占位
-10. `sogou-weixin-search` → 搜狗微信公众号文章搜索（StealthyFetcher + DynamicFetcher 双擎）
+10. `sogou-weixin-search` → 搜狗微信公众号文章搜索（WechatSogou 库 + Tavily 全文兜底）
 
 **清理**：装配完成后主 agent 执行 `Remove-Item -Recurse -Force "{TMPDIR}"` 清理临时文件。
 
