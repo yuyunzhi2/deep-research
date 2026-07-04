@@ -312,18 +312,38 @@ Step 3 — 免费数据源补强（Layer 4，与 Scrapling 抓取并行）
 
    终止后，已获得的 URL 直接进入 Step 4 抓取队列。未完成的子问题在数据池中标记 gap。
 
-**图片兜底（SearXNG 图搜）**：当某子问题在 data-pool 的 `images[]` 中候选图 < 2 张时，用 SearXNG 图片搜索补强：
+**图片搜索（三路并行，B 路为主 + A 路语义搜索 + C 路兜底）**：
 
+图片搜索在 Step 4 抓取完成后、data-pool 构建前执行。三路结果合并写入 data-pool.json 的 `images[]` 字段。
+
+**B 路 — 正文抽图（优先级最高，与抓取并行）**：
+每篇成功抓取的页面，将其原始 HTML 写入 `{TMPDIR}/scraped/<hash>.html`（首行 `<!-- url: {原始URL} -->`），然后调用：
+```
+python {TOOLSDIR}/dr_tools.py extract-images --datapool {TMPDIR}/data-pool.json --scraped-dir {TMPDIR}/scraped
+```
+正文原图与文章内容天然相关，是最可靠的图片来源。`origin=scraped`。
+
+**A 路 — Tavily 语义图搜（主力补强）**：
+当 B 路某子问题候选图 < 3 张时，用 Tavily 搜索语义相关图片（Tavily 有 LLM 驱动的语义搜索，返回的图片自带 AI 描述，质量远高于关键词匹配）：
+```
+python {TOOLSDIR}/dr_tools.py tavily-image-search \
+  --query "{子问题核心名词} {target_year}" \
+  --output {TMPDIR}/tavily-img-{index}.json \
+  --max-results 5
+```
+从输出 JSON 的 `images[]` 取 `url` + `description`（作为 alt），写入 data-pool 的 `images[]`，标 `origin=tavily`。
+⚠️ 关键词优化：不要用完整子问题描述，提取核心名词 + 限定词（如"第四代住宅 架空层 剖面"、"深圳 住宅 立面 UHPC"、"小区 归家动线 雨棚"）。
+Tavily API 不可用（未配置 KEY / 网络错误）→ 自动降级到 C 路。
+
+**C 路 — SearXNG 图搜兜底**：
+当 A 路不可用或某子问题仍候选不足时，用 SearXNG 图片搜索兜底：
 ```
 webfetch(url="https://search.h33.top/search?q={URL编码的子问题关键词}&categories=images&format=json", timeout=10)
 ```
+从 `results[].img_src` 取图 URL 写入 `images[]`，标 `origin=searxng`。每子问题最多补 3 张。
+⚠️ 过滤：跳过 `.svg`、含 `thumbnail`/`thumb`/`64px` 的 URL；`img_src` 以 `//` 开头补 `https:` 前缀。
 
-从返回 JSON 的 `results[].img_src` 取图 URL，连同 `results[].url`（source page）写入 `images[]`，标 `origin=searxng`。每子问题最多补 3 张。失败则跳过，不阻塞。
-⚠️ **重要**：SearXNG 图搜返回的 `img_src` 可能是缩略图 URL，需过滤：
-- 跳过 URL 含 `thumbnail`、`thumb`、`64px`、`&w=64`、`&s=` 的结果
-- 跳过 `.svg` 格式（非照片类）
-- 优先选择 URL 中含 `original`、`full`、`large`、`big` 的结果
-- `img_src` 以 `//` 开头时补全 `https:` 前缀
+**合并规则**：三路图片去重（按 URL），每子问题目标 5-8 张候选。B 路 > A 路 > C 路优先级。
 
 Step 4 — Scrapling 批量抓取（与 Step 3 并行）
 
@@ -354,13 +374,7 @@ Step 4 — Scrapling 批量抓取（与 Step 3 并行）
    │ 所有抓取工具全部失败则标记"来源稀缺"并跳过该子问题。    │
    └─────────────────────────────────────────────────────┘
 
-**图片候选采集（与抓取并行）**：每篇成功抓取的页面，将其原始 HTML 写入 `{TMPDIR}/scraped/<hash>.html`，文件首行必须是 `<!-- url: {原始URL} -->` 注释（供 `extract-images` 反查来源）。写完后调用：
-
-```
-python {TOOLSDIR}/dr_tools.py extract-images --datapool {TMPDIR}/data-pool.json --scraped-dir {TMPDIR}/scraped
-```
-
-该命令从 HTML 提取候选图（过滤图标/头像/追踪像素），写入 data-pool.json 的 `images[]` 字段。
+**正文抽图（B 路）执行**：在抓取阶段并行执行（见上方"图片搜索"B 路），将 HTML 写入 `{TMPDIR}/scraped/` 后调用 `extract-images`。
 
 Step 5 — 直接提取数据池（不嵌套子 agent，I/O 并行）
 

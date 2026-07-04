@@ -1086,7 +1086,7 @@ def extract_images(datapool_path: str, scraped_dir: str) -> dict:
 
 
 _IMG_PLACEHOLDER_RE = re.compile(
-    r'\[IMG:([^|\]]+)\|([^|\]]+)\|([^|\]]+)(?:\|([^|\]]+)\|([^|\]]+))?(?:\|([^|\]]+)\|([^|\]]+))?\]'
+    r'\[IMG:([^|\]]+)\|([^|\]]+)\|([^|\]]+)(?:\|([^|\]]+)\|([^|\]]+))?(?:\|([^|\]]+)\|([^|\]]+))?(?:\|([^|\]]+)\|([^|\]]+))?(?:\|([^|\]]+)\|([^|\]]+))?\]'
 )
 _SUBSECTION_RE = re.compile(r'^###\s+([\d.]+)\s+(.*)$', re.MULTILINE)
 
@@ -1288,6 +1288,88 @@ def apply_images(chapters_dir: str, verified_path: str, assets_base: str) -> dic
 
     return {'passed': True, 'issues': issues,
             'replaced': replaced, 'removed': removed}
+
+# ── Tavily Image Search ──────────────────────────────────────────────────
+
+def tavily_image_search(query: str, output_path: str, max_results: int = 8) -> dict:
+    """Search images via Tavily API with semantic relevance.
+
+    Tavily uses LLM-driven search, returning highly relevant images with
+    AI-generated descriptions. Requires TAVILY_API_KEY environment variable.
+
+    Returns {passed, issues, query, images_found, images_file}.
+    """
+    import os
+    api_key = os.environ.get('TAVILY_API_KEY', '')
+    if not api_key:
+        return {'passed': False, 'issues': ['TAVILY_API_KEY not set'],
+                'query': query, 'images_found': 0, 'images_file': ''}
+
+    import urllib.request
+    import urllib.parse
+
+    payload = json.dumps({
+        'api_key': api_key,
+        'query': query,
+        'search_depth': 'basic',
+        'include_images': True,
+        'include_image_descriptions': True,
+        'max_results': max_results,
+    }).encode('utf-8')
+
+    req = urllib.request.Request(
+        'https://api.tavily.com/search',
+        data=payload,
+        headers={'Content-Type': 'application/json'},
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+    except Exception as e:
+        return {'passed': False, 'issues': [f'Tavily API error: {e}'],
+                'query': query, 'images_found': 0, 'images_file': ''}
+
+    images = []
+    for img in data.get('images', []):
+        if isinstance(img, dict):
+            url = img.get('url', '') or ''
+            desc = img.get('description', '') or ''
+        else:
+            url = str(img)
+            desc = ''
+        if not url or _is_noise_image(url, desc):
+            continue
+        if url.startswith('//'):
+            url = 'https:' + url
+        images.append({
+            'url': url,
+            'alt': desc[:200] if desc else '',
+            'description': desc,
+            'origin': 'tavily',
+        })
+
+    # Also extract page results for context (source pages)
+    results = []
+    for r in data.get('results', [])[:max_results]:
+        results.append({
+            'title': r.get('title', ''),
+            'url': r.get('url', ''),
+            'content': r.get('content', '')[:500],
+        })
+
+    output = {
+        'query': query,
+        'images': images[:max_results],
+        'source_pages': results,
+    }
+    with open(output_path, 'w', encoding='utf-8') as f:
+        json.dump(output, f, ensure_ascii=False, indent=2)
+
+    return {'passed': True, 'issues': [],
+            'query': query, 'images_found': len(images),
+            'images_file': output_path}
+
 
 # ── Sogou Weixin Search ──────────────────────────────────────────────────
 

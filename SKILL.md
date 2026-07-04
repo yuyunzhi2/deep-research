@@ -197,13 +197,21 @@ repository: https://github.com/hoolulu/deep-research
       下载引擎已优化：自动添加 Referer 头绕过防盗链，处理协议相对 URL（`//cdn...`），
       首次失败后用 Scrapling StealthyFetcher 重试。过小图片（<500B）自动跳过。
 
-    → Step 2 — 主 agent 多模态识图校验
-      逐条读取 {TMPDIR}/images-to-verify.json 中的项：
-      - 用 view_image 读取每个 candidate 的 local_path
-      - 比对该子节 text_snippet，判断图片是否与正文内容契合
-      - 契合 → 记录 chosen_local_path；不契合 → 试下一个候选
-      - 全部候选都不契合 → chosen_local_path 留空（该子节无图）
-      - 无多模态能力 → 直接采用首选候选（降级，在 manifest 标注 degraded）
+    → Step 2 — 主 agent 多模态识图校验（图片-正文匹配审查）
+      逐条读取 {TMPDIR}/images-to-verify.json 中的项，对每个子节执行：
+      1. 用 view_image 读取候选图的 local_path（从首选开始）
+      2. 判断标准（必须同时满足）：
+         - 图片内容与该子节 text_snippet 描述的主题一致（如子节讲"架空层"，图必须展示架空层空间）
+         - 图片是实景照/图表/设计图，而非纯装饰、logo、截图 UI、风景照
+         - 图片清晰可辨识（非模糊缩略图、非占位图）
+      3. 判断结果：
+         - 契合 → 记录 chosen_local_path，进入下一个子节
+         - 不契合 → 试下一个候选图
+         - 全部候选都不契合 → chosen_local_path 留空（该子节无图，不强行配图）
+      4. 降级策略：
+         - 无多模态能力 → 优先选 origin=tavily 的首选候选（Tavily 语义搜索已做相关性排序）
+         - 无 tavily 候选 → 选 origin=scraped 且 parent_url 与 facts[].url 同源的图
+         - 降级在 manifest 标注 degraded=true
       输出 {TMPDIR}/images-verified.json（结构同 to-verify，每项加 chosen_local_path 字段）
 
     → Step 3 — 注入图片或删除占位

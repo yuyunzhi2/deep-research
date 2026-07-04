@@ -189,6 +189,12 @@ def main():
     p.add_argument('--output', required=True, help='Output JSON file path')
     p.add_argument('--max-results', type=int, default=10, help='Max articles to fetch (default 10)')
 
+    p = sub.add_parser('tavily-image-search',
+                       help='Search images via Tavily API with semantic relevance')
+    p.add_argument('--query', required=True, help='Image search query')
+    p.add_argument('--output', required=True, help='Output JSON file path')
+    p.add_argument('--max-results', type=int, default=8, help='Max images (default 8)')
+
     args = parser.parse_args()
 
     # ── Dispatch: checks ──
@@ -408,6 +414,12 @@ def main():
     elif args.command == 'sogou-weixin-search':
         from dr_gen import sogou_weixin_search
         result = sogou_weixin_search(args.query, args.output, args.max_results)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        sys.exit(0 if result['passed'] else 1)
+
+    elif args.command == 'tavily-image-search':
+        from dr_gen import tavily_image_search
+        result = tavily_image_search(args.query, args.output, args.max_results)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         sys.exit(0 if result['passed'] else 1)
 
